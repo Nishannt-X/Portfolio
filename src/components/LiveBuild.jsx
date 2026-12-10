@@ -17,33 +17,42 @@ import { useLayoutEffect, useRef, useState } from 'react';
  */
 
 // ─── Tunables ────────────────────────────────────────────────────────────────
+// Budget: first box ~0.3s after mount, hero done ~1s, any section done ~1s after it scrolls in.
 const T = {
   agentsDesktop: 18,
   agentsMobile: 10,
-  bootMs: 480, // twinkling "+" swarm before work starts
-  startJitter: 200, // first-task desync
-  claimJitter: 90, // later-task desync
-  travelMin: 350,
-  travelMax: 900,
-  bootTravelMax: 520, // first claims glide in faster so boxes show up ~1s after load
-  drawMin: 250,
-  drawMax: 450,
-  typeBase: 250,
-  typePerChar: 14,
-  typeMax: 1800,
-  chipWipe: 350,
-  mediaWipe: 600,
-  dwellMin: 100,
-  dwellMax: 250,
-  boxFadeDelay: 200,
+  bootMs: 120, // twinkling "+" swarm before work starts
+  startJitter: 60, // first-task desync
+  claimJitter: 25, // later-task desync
+  travelMin: 110,
+  travelMax: 260,
+  travelPerPx: 0.25, // ms of flight per px of distance (clamped to min/max)
+  bootTravelMax: 200, // first claims glide in faster so boxes show up right after load
+  drawMin: 90,
+  drawMax: 170,
+  typeBase: 90,
+  typePerChar: 4,
+  typeMax: 420,
+  chipWipe: 140,
+  mediaWipe: 260,
+  dwellMin: 30,
+  dwellMax: 80,
+  boxFadeDelay: 120,
   fadeMs: 200,
-  linger: 1200, // idle agents hover as arrows this long before going "+"
-  frameDraw: 450,
-  frameHold: 1100,
+  linger: 900, // idle agents hover as arrows this long before going "+"
+  frameDraw: 260,
+  frameHold: 700,
   maxFrames: 6,
+  // Deadline pressure: when more layers wait in view than agents can do in one round, every
+  // duration shrinks so the backlog still lands within ~budgetMs (cycleMs ≈ one nominal task).
+  cycleMs: 520,
+  budgetMs: 650,
+  maxPressure: 4,
+  deadlineMs: 700, // per layer: rush whatever is left once it has waited this long in view
   forceRatio: 0.55, // safety net: ≥55% visible …
-  forceAfter: 2800, // … for this long (at 1×) → instant reveal
-  scanEvery: 100,
+  forceAfter: 1200, // … for this long (at 1×) → instant reveal
+  forceAfterBusy: 600, // extra grace when an agent is already working on it
+  scanEvery: 50,
   statsEvery: 125,
   nearPointer: 120,
   idleSleep: 1500,
@@ -87,7 +96,7 @@ function revealEverything() {
 const CSS = `
 [data-lb="0"]{opacity:0!important}
 .lb-overlay{position:fixed;inset:0;pointer-events:none;z-index:90;overflow:hidden;contain:strict}
-.lb-agent{position:absolute;left:0;top:0;z-index:3;opacity:0;transition:opacity .35s ease;will-change:transform,opacity}
+.lb-agent{position:absolute;left:0;top:0;z-index:3;opacity:0;transition:opacity .2s ease;will-change:transform,opacity}
 .lb-agent.on{opacity:1}
 .lb-agent svg{position:absolute;display:none;overflow:visible}
 .lb-agent[data-shape=arrow] .lb-arrow,.lb-agent[data-shape=plus] .lb-plus,.lb-agent[data-shape=ibeam] .lb-ibeam{display:block}
@@ -95,7 +104,7 @@ const CSS = `
 .lb-plus{left:-6px;top:-6px;animation:lb-tw var(--tw,1.6s) ease-in-out infinite}
 .lb-ibeam{left:-4.5px;top:-8px;filter:drop-shadow(0 1px 1px rgba(0,0,0,.5))}
 @keyframes lb-tw{0%,100%{transform:rotate(0) scale(1);opacity:1}50%{transform:rotate(45deg) scale(.78);opacity:.55}}
-.lb-box{position:absolute;left:0;top:0;z-index:2;box-sizing:border-box;border:1px solid #2aa8ff;background:rgba(42,168,255,.06);transition:opacity .2s ease;will-change:transform;contain:layout style}
+.lb-box{position:absolute;left:0;top:0;z-index:2;box-sizing:border-box;border:1px solid #2aa8ff;background:rgba(42,168,255,.06);transition:opacity ${T.fadeMs}ms ease;will-change:transform;contain:layout style}
 .lb-box.out{opacity:0}
 .lb-box[data-mode=frame]{z-index:1;background:none;border-color:rgba(42,168,255,.75)}
 .lb-h{position:absolute;width:6px;height:6px;box-sizing:border-box;background:#fff;border:1px solid #2aa8ff}
@@ -229,8 +238,16 @@ function createEngine({ root, overlay, rootSelector, agentCount, onStats, onTour
   let finale = false; // email CTA built & on screen → a few agents point at it
   let cta = null;
 
-  // Durations shrink with the speed toggle and when lots of layers are waiting.
-  const k = () => 1 / (speed * pressure);
+  // Durations shrink with the speed toggle, when lots of layers are waiting, and as a layer nears
+  // its deadline (`part` = share of a full task still ahead in this phase).
+  const k = (L, now, part = 1) => {
+    let u = 1;
+    if (L && L.inAt) {
+      const left = T.deadlineMs - (now - L.inAt);
+      u = left <= 0 ? T.maxPressure : clamp((T.cycleMs * part) / left, 1, T.maxPressure);
+    }
+    return 1 / (speed * Math.max(pressure, u));
+  };
 
   // ── Layer lifecycle ──
   function complete(L) {
@@ -279,7 +296,7 @@ function createEngine({ root, overlay, rootSelector, agentCount, onStats, onTour
       if (covered.has(el)) continue;
       seen.add(el);
       if (layers.has(el)) continue;
-      const L = { el, kind: classify(el), state: 'hidden', since: 0, rect: null, agent: null, lines: null, total: 0, chars: 0 };
+      const L = { el, kind: classify(el), state: 'hidden', since: 0, inAt: 0, rect: null, agent: null, lines: null, total: 0, chars: 0 };
       layers.set(el, L);
       // Late arrivals already on screen were visible during the debounce: never yank them away.
       if (!initial && booted && onScreen(el)) complete(L);
@@ -320,18 +337,22 @@ function createEngine({ root, overlay, rootSelector, agentCount, onStats, onTour
         continue;
       }
       if (!(r.bottom > bandTop && r.top < bandBot && r.right > 0 && r.left < vw)) {
-        L.since = 0;
+        L.since = L.inAt = 0;
         if (r.top >= bandBot) below = true;
-        else above = true;
+        else if (r.bottom <= bandTop) {
+          reveal(L, now); // scrolled past (or above on load): never leave a backlog behind the reader
+          continue;
+        } else above = true;
         continue;
       }
       pendingInView++;
+      if (!L.inAt) L.inAt = now;
       const visW = Math.min(r.right, vw) - Math.max(r.left, 0);
       const visH = Math.min(r.bottom, vh) - Math.max(r.top, 0);
       const ratio = visW > 0 && visH > 0 ? (visW * visH) / Math.max(1, Math.min(r.width * r.height, vw * vh)) : 0;
       if (ratio >= T.forceRatio) {
         if (!L.since) L.since = now;
-        const limit = (L.state === 'hidden' ? T.forceAfter : T.forceAfter + 2500) / speed;
+        const limit = (L.state === 'hidden' ? T.forceAfter : T.forceAfter + T.forceAfterBusy) / speed;
         if (now - L.since > limit) {
           reveal(L, now);
           continue;
@@ -342,7 +363,7 @@ function createEngine({ root, overlay, rootSelector, agentCount, onStats, onTour
     // Reading order: rows (12px bands) top→bottom, then left→right.
     q.sort((a, b) => Math.round(a.rect.top / 12) - Math.round(b.rect.top / 12) || a.rect.left - b.rect.left);
     queue = q;
-    pressure = clamp(1 + 0.4 * (q.length / agents.length - 1), 1, 1.9);
+    pressure = clamp((Math.ceil(pendingInView / agents.length) * T.cycleMs) / T.budgetMs, 1, T.maxPressure);
     updateFinale();
 
     if (!booted) return;
@@ -432,7 +453,7 @@ function createEngine({ root, overlay, rootSelector, agentCount, onStats, onTour
     n.innerHTML = AGENT_HTML;
     n.style.color = color;
     n.style.setProperty('--tw', `${rand(1.2, 2.2).toFixed(2)}s`);
-    n.style.transitionDelay = `${Math.round(i * 40 + rand(0, 220))}ms`; // staggered boot fade-in
+    n.style.transitionDelay = `${Math.round(i * 10 + rand(0, 60))}ms`; // staggered boot fade-in
     n.querySelector('.lb-plus').style.animationDelay = `-${rand(0, 2).toFixed(2)}s`;
     n.dataset.shape = 'plus';
     overlay.appendChild(n);
@@ -482,9 +503,9 @@ function createEngine({ root, overlay, rootSelector, agentCount, onStats, onTour
     a.sx = a.x;
     a.sy = a.y;
     const dist = Math.hypot(L.rect.left - a.x, L.rect.top - a.y);
-    a.dur = clamp(T.travelMin + dist * 0.6, T.travelMin, now - t0 < 2500 ? T.bootTravelMax : T.travelMax) * k();
-    a.t0 = now + rand(0, T.claimJitter); // boot readyAt already carries the 0-350ms start jitter
-    a.arc = rand(0.1, 0.25) * (Math.random() < 0.5 ? -1 : 1);
+    a.dur = clamp(T.travelMin + dist * T.travelPerPx, T.travelMin, now - t0 < 1500 ? T.bootTravelMax : T.travelMax) * k(L, now);
+    a.t0 = now + rand(0, T.claimJitter * k(L, now)); // boot readyAt already carries the start jitter
+    a.arc = rand(0.06, 0.16) * (Math.random() < 0.5 ? -1 : 1);
   }
 
   /** Hand the reading-ordered queue to the nearest idle agents, one agent per layer. */
@@ -519,13 +540,13 @@ function createEngine({ root, overlay, rootSelector, agentCount, onStats, onTour
       L.lines = measureLines(el, r);
       L.total = L.lines.reduce((s, l) => s + (l.r - l.l), 0) || 1;
       L.chars = Math.max(1, (el.textContent || '').trim().length);
-      a.dur = Math.min(T.typeMax, T.typeBase + T.typePerChar * L.chars) * k();
+      a.dur = Math.min(T.typeMax, T.typeBase + T.typePerChar * L.chars) * k(L, now, 0.45);
       textClip(L, 0, r.width);
     } else if (L.kind === 'chip') {
-      a.dur = T.chipWipe * k();
+      a.dur = T.chipWipe * k(L, now, 0.45);
       el.style.clipPath = `inset(-3px ${(r.width + 6).toFixed(1)}px -3px -3px)`;
     } else {
-      a.dur = T.mediaWipe * k();
+      a.dur = T.mediaWipe * k(L, now, 0.45);
       el.style.clipPath = 'inset(100% -3px -3px -3px)';
       el.style.scale = '1.04';
     }
@@ -616,7 +637,7 @@ function createEngine({ root, overlay, rootSelector, agentCount, onStats, onTour
           a.box.rect = r;
           a.state = 'draw';
           a.t0 = now;
-          a.dur = (T.drawMin + Math.min(T.drawMax - T.drawMin, (r.width + r.height) / 6)) * k();
+          a.dur = (T.drawMin + Math.min(T.drawMax - T.drawMin, (r.width + r.height) / 12)) * k(L, now, 0.65);
         }
         break;
       }
@@ -672,7 +693,7 @@ function createEngine({ root, overlay, rootSelector, agentCount, onStats, onTour
           a.L = null;
           a.state = 'dwell';
           a.t0 = now;
-          a.dur = rand(T.dwellMin, T.dwellMax) / speed;
+          a.dur = rand(T.dwellMin, T.dwellMax) * k(null, now);
         }
         break;
       }
@@ -690,8 +711,8 @@ function createEngine({ root, overlay, rootSelector, agentCount, onStats, onTour
     let jx = 0;
     let jy = 0;
     if (working && a.state !== 'travel') {
-      jx = Math.sin(now * 0.017 + a.seed) * 1.1;
-      jy = Math.cos(now * 0.013 + a.seed * 1.3) * 1.1;
+      jx = Math.sin(now * 0.017 + a.seed) * 0.7;
+      jy = Math.cos(now * 0.013 + a.seed * 1.3) * 0.7;
     }
     const targetRot = a.shape === 'arrow' ? clamp(vx / 40, -18, 18) : 0;
     a.rot += (targetRot - a.rot) * Math.min(1, dt * 10);
